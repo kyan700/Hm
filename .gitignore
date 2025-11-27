@@ -1,18 +1,201 @@
-# Build and Release Folders
-bin-debug/
-bin-release/
-[Oo]bj/
-[Bb]in/
+#!/usr/bin/env bash
+# Usage: ./create_repo_with_api.sh <repo-name> [public|private] [-o org] [-d "description"] [--no-readme]
+# Examples:
+#   ./create_repo_with_api.sh my-repo public
+#   ./create_repo_with_api.sh my-repo private -o my-org -d "مشروع تجريبي"
+set -euo pipefail
 
-# Other files and folders
-.settings/
+# Defaults
+VIS="public"
+ORG=""
+DESC=""
+INIT_README=true
 
-# Executables
-*.swf
-*.air
-*.ipa
-*.apk
+print_usage() {
+  cat <<EOF
+Usage: $0 <repo-name> [public|private] [-o org] [-d "description"] [--no-readme]
+Environment:
+  GITHUB_TOKEN must be set to a Personal Access Token or fine-grained token with repo scope.
+Notes:
+  - If -o org is provided, repo is created in that organization (requires permissions).
+  - Script prefers SSH if keys are available; otherwise it will push via HTTPS.
+EOF
+}
 
-# Project files, i.e. `.project`, `.actionScriptProperties` and `.flexProperties`
-# should NOT be excluded as they contain compiler settings and other important
-# information for Eclipse / Flash Builder.
+# minimal arg parsing
+if [ $# -lt 1 ]; then
+  print_usage
+  exit 1
+fi
+
+REPO="$1"
+shift || true
+
+while (( "$#" )); do
+  case "$1" in
+    public|private)
+      VIS="$1"
+      shift
+      ;;
+    -o|--org)
+      ORG="${2:-}"
+      shift 2
+      ;;
+    -d|--desc)
+      DESC="${2:-}"
+      shift 2
+      ;;
+    --no-readme)
+      INIT_README=false
+      shift
+      ;;
+    -h|--help)
+      print_usage
+      exit 0
+      ;;
+    *)
+      echo "خيار غير معروف: $1"
+      print_usage
+      exit 1
+      ;;
+  esac
+done
+
+if [ -z "${GITHUB_TOKEN:-}" ]; then
+  echo "ضع Personal Access Token في المتغير GITHUB_TOKEN"
+  echo "مثال: export GITHUB_TOKEN=ghp_xxx"
+  exit 1
+fi
+
+# Check required commands
+for cmd in curl git; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "يرجى تثبيت: $cmd"
+    exit 1
+  fi
+done
+
+HAS_JQ=true
+if ! command -v jq >/dev/null 2>&1; then
+  HAS_JQ=false
+  echo "تحذير: jq غير مثبت — سيتم استخدام طرق بديلة لتحليل JSON (أقل موثوقية)"
+fi
+
+API_URL="https://api.github.com"
+if [ -n "$ORG" ]; then
+  CREATE_URL="$API_URL/orgs/$ORG/repos"
+else
+  CREATE_URL="$API_URL/user/repos"
+fi
+
+PRIVATE=false
+if [ "$VIS" = "private" ]; then
+  PRIVATE=true
+fi
+
+# Build JSON body safely
+if $HAS_JQ; then
+  BODY=$(jq -n \
+    --arg name "$REPO" \
+    --argjson private "$PRIVATE" \
+    --arg description "$DESC" \
+    '{name:$name, private:$private, description:($description|select(.!=""))}')
+else
+  # Basic manual JSON (escape quotes in desc)
+  ESC_DESC=$(printf '%s' "$DESC" | sed -e 's/"/\\"/g')
+  BODY="{\"name\":\"$REPO\",\"private\":$PRIVATE"
+  if [ -n "$ESC_DESC" ]; then
+    BODY="$BODY,\"description\":\"$ESC_DESC\""
+  fi
+  BODY="$BODY}"
+fi
+
+# Create repo
+HTTP_RESPONSE=$(mktemp)
+HTTP_STATUS=$(curl -sS -w "%{http_code}" -o "$HTTP_RESPONSE" \
+  -X POST "$CREATE_URL" \
+  -H "Authorization: Bearer $GITHUB_TOKEN" \
+  -H "Accept: application/vnd.github+json" \
+  -H "Content-Type: application/json" \
+  -d "$BODY")
+
+if [ "$HTTP_STATUS" -ne 201 ]; then
+  echo "فشل إنشاء المستودع. رمز الاستجابة: $HTTP_STATUS"
+  echo "تفاصيل الخرج:"
+  cat "$HTTP_RESPONSE"
+  rm -f "$HTTP_RESPONSE"
+  exit 1
+fi
+
+# Parse response for clone URLs and owner/login
+if $HAS_JQ; then
+  CLONE_URL=$(jq -r '.clone_url' < "$HTTP_RESPONSE")
+  SSH_URL=$(jq -r '.ssh_url' < "$HTTP_RESPONSE")
+  OWNER=$(jq -r '.owner.login' < "$HTTP_RESPONSE")
+else
+  # crude extraction
+  CLONE_URL=$(grep -o '"clone_url"[[:space:]]*:[[:space:]]*"[^"]*"' "$HTTP_RESPONSE" | head -n1 | sed -E 's/.*:"([^"]*)"/\1/')
+  SSH_URL=$(grep -o '"ssh_url"[[:space:]]*:[[:space:]]*"[^"]*"' "$HTTP_RESPONSE" | head -n1 | sed -E 's/.*:"([^"]*)"/\1/')
+  OWNER=$(grep -o '"owner"[[:space:]]*:[^}]*' "$HTTP_RESPONSE" | grep -o '"login"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n1 | sed -E 's/.*:"([^"]*)"/\1/')
+fi
+
+rm -f "$HTTP_RESPONSE"
+
+echo "تم إنشاء المستودع: $OWNER/$REPO"
+echo "SSH URL: $SSH_URL"
+echo "HTTPS URL: $CLONE_URL"
+
+# Initialize local git repo (if not inside a git repo already)
+if [ -d .git ]; then
+  echo "الدليل الحالي بالفعل مستودع Git (يسمح بالإضافة والدفعات إلى الريموت)."
+else
+  git init
+fi
+
+# Create README if requested and nothing to commit yet
+if $INIT_README; then
+  if [ ! -f README.md ]; then
+    echo "# $REPO" > README.md
+    if [ -n "$DESC" ]; then
+      echo >> README.md
+      echo "$DESC" >> README.md
+    fi
+  fi
+fi
+
+# Stage and commit (only if there are changes)
+if ! git diff --quiet --ignore-submodules --cached; then
+  git add .
+  git commit -m "Initial commit — $REPO" || true
+fi
+
+# Choose remote URL strategy:
+# - prefer SSH if user has an SSH key (attempt ssh -T quickly)
+USE_SSH=false
+if command -v ssh >/dev/null 2>&1; then
+  if ssh -o BatchMode=yes -o ConnectTimeout=5 -T git@github.com >/dev/null 2>&1; then
+    USE_SSH=true
+  fi
+fi
+
+if $USE_SSH && [ -n "$SSH_URL" ]; then
+  echo "استخدام SSH للـ remote"
+  git remote remove origin 2>/dev/null || true
+  git remote add origin "$SSH_URL"
+  git branch -M main 2>/dev/null || true
+  git push -u origin main
+else
+  echo "استخدام HTTPS للـ remote"
+  # Use token in push URL temporarily to allow first push (we'll remove token after).
+  AUTH_URL="https://${GITHUB_TOKEN}@github.com/${OWNER}/${REPO}.git"
+  CLEAN_URL="https://github.com/${OWNER}/${REPO}.git"
+  git remote remove origin 2>/dev/null || true
+  git remote add origin "$AUTH_URL"
+  git branch -M main 2>/dev/null || true
+  # push (the token is used only in the remote URL, will be removed below)
+  git push -u origin main
+  # replace remote to remove token from git config
+  git remote set-url origin "$CLEAN_URL"
+fi
+
+echo "انتهى: المستودع جاهز على https://github.com/$OWNER/$REPO"
